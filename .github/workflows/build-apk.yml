@@ -1,0 +1,503 @@
+name: Build Ymor APK
+
+# Build jalan OTOMATIS begitu file di-commit/di-upload ke branch utama.
+# Tombol "Run workflow" (manual) tetap tersedia sebagai cadangan.
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ymor-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: mesin editor video Concat (Rust + FFmpeg) untuk HP 64-bit (arm64-v8a).
+  # Build pertama lama (±60-90 menit); hasilnya DISIMPAN di cache, jadi build YMOR
+  # berikutnya hanya memakai ulang hasil ini selama sumber Concat tidak berubah.
+  # Sumber Concat: file Concat-main.zip di root repository (jika ada), kalau tidak
+  # ada diambil langsung dari https://github.com/jub0t/Concat (branch utama).
+  # ---------------------------------------------------------------------------
+  engine:
+    name: Build Concat engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+
+      - name: Free up disk space (SDK/NDK dibiarkan)
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /usr/local/share/powershell /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          df -h / | tail -n 1
+
+      - name: Locate Concat source
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          FOUND=""
+          while IFS= read -r -d '' zip; do
+            if unzip -Z1 "$zip" 2>/dev/null | grep -Eq '(^|/)android-native/build-rust\.sh$'; then
+              FOUND="$zip"; break
+            fi
+          done < <(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' -print0)
+          mkdir -p "$RUNNER_TEMP/concat"
+          if [[ -n "$FOUND" ]]; then
+            echo "Memakai sumber Concat dari: $FOUND"
+            unzip -q -o "$FOUND" -d "$RUNNER_TEMP/concat"
+            KEY="zip-$(sha256sum "$FOUND" | cut -c1-16)"
+          else
+            echo "Concat-main.zip tidak ada di repository; mengambil dari GitHub (branch utama)."
+            git clone --depth 1 https://github.com/jub0t/Concat.git "$RUNNER_TEMP/concat/Concat-main"
+            KEY="git-$(git -C "$RUNNER_TEMP/concat/Concat-main" rev-parse --short=16 HEAD)"
+          fi
+          BUILD_SH="$(find "$RUNNER_TEMP/concat" -maxdepth 3 -type f -path '*android-native/build-rust.sh' -print -quit)"
+          test -n "$BUILD_SH" || { echo "::error title=Concat tidak lengkap::android-native/build-rust.sh tidak ditemukan."; exit 1; }
+          CONCAT_DIR="$(dirname "$(dirname "$BUILD_SH")")"
+          chmod +x "$CONCAT_DIR/android-native/build-rust.sh" "$CONCAT_DIR"/src/scripts/*.sh
+          echo "concat_dir=$CONCAT_DIR" >> "$GITHUB_OUTPUT"
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+          echo "Folder Concat: $CONCAT_DIR  (kunci cache: $KEY)"
+
+      # Hasil jadi (libconcat_mobile.so + binding Kotlin) dipakai ulang bila sumber sama.
+      - name: Engine cache
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/engine-out
+          key: concat-engine-arm64-${{ steps.src.outputs.key }}
+
+      - name: Pinned Rust toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' "${{ steps.src.outputs.concat_dir }}/src/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389
+        with:
+          tool: cargo-ndk
+
+      - name: System libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+
+      - name: FFmpeg for Android (cached)
+        if: steps.cache.outputs.cache-hit != 'true'
+        id: ffmpeg
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.src.outputs.concat_dir }}/src/vendor/ffmpeg/aarch64-linux-android
+          key: ffmpeg-aarch64-linux-android-${{ hashFiles('**/ffmpeg-mobile.sh') }}-${{ steps.src.outputs.key }}
+
+      - name: FFmpeg for Android
+        if: steps.cache.outputs.cache-hit != 'true' && steps.ffmpeg.outputs.cache-hit != 'true'
+        run: ${{ steps.src.outputs.concat_dir }}/src/scripts/ffmpeg-mobile.sh aarch64-linux-android
+
+      - name: FFmpeg for Android (save)
+        if: steps.cache.outputs.cache-hit != 'true' && steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.src.outputs.concat_dir }}/src/vendor/ffmpeg/aarch64-linux-android
+          key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
+      - name: Android libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: ${{ steps.src.outputs.concat_dir }}/src/scripts/android-libs.sh aarch64-linux-android
+
+      - name: Room for the build's peak memory (swap 12 GB)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          avail_kb() { df --output=avail -k "$1" | tail -1; }
+          dir=/
+          if [ -d /mnt ] && [ "$(avail_kb /mnt)" -gt $((24 * 1024 * 1024)) ]; then dir=/mnt; fi
+          sudo fallocate -l 12G "$dir/build.swap"
+          sudo chmod 600 "$dir/build.swap"
+          sudo mkswap "$dir/build.swap" >/dev/null
+          sudo swapon "$dir/build.swap"
+          free -h
+
+      - name: Build engine and Kotlin bindings
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CONCAT_DIR="${{ steps.src.outputs.concat_dir }}"
+          "$CONCAT_DIR/android-native/build-rust.sh" release aarch64-linux-android 2>&1 | tee "$RUNNER_TEMP/engine-build.log"
+          OUT="$RUNNER_TEMP/engine-out"
+          rm -rf "$OUT"; mkdir -p "$OUT/jniLibs" "$OUT/java"
+          cp -r "$CONCAT_DIR/android-native/app/src/main/jniLibs/." "$OUT/jniLibs/"
+          cp -r "$CONCAT_DIR/android-native/app/src/main/java/uniffi" "$OUT/java/uniffi"
+          test -f "$OUT/jniLibs/arm64-v8a/libconcat_mobile.so" || { echo "::error title=Mesin Concat::libconcat_mobile.so tidak dihasilkan."; exit 1; }
+          find "$OUT" -type f | head -20
+          du -sh "$OUT"
+
+      - name: Upload engine
+        uses: actions/upload-artifact@v7
+        with:
+          name: concat-engine
+          path: ${{ runner.temp }}/engine-out
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload engine build log (only on failure)
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: concat-engine-log
+          path: ${{ runner.temp }}/engine-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  build:
+    name: Build Android APK
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+
+      # Proyek ini besar; runner gratis hanya punya ~14 GB disk kosong.
+      # Hapus alat bawaan yang tidak dipakai SEBELUM memasang JDK/SDK.
+      - name: Free up disk space
+        shell: bash
+        run: |
+          df -h / | tail -n 1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /usr/local/share/powershell /opt/hostedtoolcache/CodeQL \
+            /usr/local/lib/android/sdk/ndk 2>/dev/null || true
+          df -h / | tail -n 1
+
+      # Mode 1: file proyek langsung ada di root repository.
+      # Mode 2: proyek dibungkus satu file .zip (cara upload lewat browser,
+      #         karena GitHub web hanya menerima ±100 file sekali upload).
+      - name: Locate project (use original YMOR source)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f gradlew && -f settings.gradle.kts ]]; then
+            echo "Proyek ditemukan langsung di root repository."
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+          else
+            FOUND=""
+            # Preferensi utama: arsip source asli bernama YMOR-Android.zip.
+            # Jangan memilih arsip hasil eksperimen/perbaikan secara acak.
+            for preferred in "./YMOR-Android.zip" "./Ymor-Android-Project.zip"; do
+              if [[ -f "$preferred" ]] && unzip -Z1 "$preferred" 2>/dev/null | grep -Eq '(^|/)androidApp/build\.gradle\.kts$'; then
+                FOUND="$preferred"
+                break
+              fi
+            done
+
+            # Jika nama arsip berbeda, gunakan hanya bila tepat satu arsip proyek tersedia.
+            if [[ -z "$FOUND" ]]; then
+              CANDIDATES=()
+              while IFS= read -r -d '' zip; do
+                listing="$(unzip -Z1 "$zip" 2>/dev/null || true)"
+                if grep -Eq '(^|/)androidApp/build\.gradle\.kts$' <<<"$listing"; then
+                  CANDIDATES+=("$zip")
+                fi
+              done < <(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' -print0 | sort -z)
+              if [[ ${#CANDIDATES[@]} -eq 1 ]]; then
+                FOUND="${CANDIDATES[0]}"
+              elif [[ ${#CANDIDATES[@]} -gt 1 ]]; then
+                echo "::error title=Arsip YMOR ganda::Ada beberapa ZIP proyek. Simpan source asli sebagai YMOR-Android.zip agar yang dibangun tidak salah."
+                printf 'ZIP proyek: %s\n' "${CANDIDATES[@]}"
+                exit 1
+              fi
+            fi
+
+            if [[ -z "$FOUND" ]]; then
+              echo "::error title=Proyek tidak ditemukan::Upload folder source YMOR langsung atau arsip YMOR-Android.zip ke root repository."
+              ls -la
+              exit 1
+            fi
+
+            echo "Membongkar source YMOR: $FOUND"
+            mkdir -p "$RUNNER_TEMP/ymor-src"
+            unzip -q -o "$FOUND" -d "$RUNNER_TEMP/ymor-src"
+            GRADLEW="$(find "$RUNNER_TEMP/ymor-src" -maxdepth 3 -type f -name gradlew -print -quit)"
+            [[ -n "$GRADLEW" ]] || { echo "::error::gradlew tidak ditemukan di arsip YMOR."; exit 1; }
+            PROJECT_DIR="$(dirname "$GRADLEW")"
+          fi
+
+          test -f "$PROJECT_DIR/settings.gradle.kts" || { echo "::error::settings.gradle.kts tidak ada di $PROJECT_DIR"; exit 1; }
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Folder proyek: $PROJECT_DIR"
+          ls "$PROJECT_DIR"
+
+      # KSP 2.3.13 adalah rilis yang ditandai upstream memiliki regresi.
+      # Pin 2.3.14 hanya di workspace sementara GitHub Runner; source di repository
+      # dan seluruh UI/fitur YMOR tidak diubah.
+      - name: Apply CI-only KSP fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_FILE="$PROJECT_DIR/gradle/libs.versions.toml"
+          if [[ -f "$VERSION_FILE" ]] && grep -Eq '^ksp[[:space:]]*=[[:space:]]*"2\.3\.13"' "$VERSION_FILE"; then
+            sed -i -E 's/^(ksp[[:space:]]*=[[:space:]]*)"2\.3\.13"/\1"2.3.14"/' "$VERSION_FILE"
+            echo "KSP dinaikkan ke 2.3.14 hanya untuk proses build sementara."
+          fi
+          grep -E '^ksp[[:space:]]*=' "$VERSION_FILE" || true
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      # Catatan: proyek ini memakai compileSdk 37.1, paket SDK-nya bernama
+      # "platforms;android-37.1". Paket "platforms;android-37" TIDAK ADA di
+      # katalog Google, jadi jangan dipakai.
+      # Kalau satu paket gagal, build tetap lanjut: Gradle/AGP akan mencoba
+      # mengunduhnya sendiri.
+      - name: Install Android build packages
+        shell: bash
+        run: |
+          set -uo pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          for pkg in "platform-tools" "platforms;android-37.1" "build-tools;37.0.0" "ndk;30.0.16248370" "cmake;4.1.2"; do
+            echo "::group::sdkmanager --install $pkg"
+            if ! sdkmanager --install "$pkg"; then
+              echo "::warning title=SDK package::Gagal memasang '$pkg' lewat sdkmanager; Gradle akan mencoba sendiri."
+            fi
+            echo "::endgroup::"
+          done
+          sdkmanager --list_installed || true
+
+      # Folder submodule (metroproto & libopus) kosong di file ZIP, isi dari sumber aslinya.
+      - name: Restore source-only submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          clone() {
+            local url="$1" dest="$2" branch="${3:-}"
+            for attempt in 1 2 3; do
+              rm -rf "$dest"
+              if [[ -n "$branch" ]]; then
+                git clone --depth 1 --branch "$branch" "$url" "$dest" && return 0
+              else
+                git clone --depth 1 "$url" "$dest" && return 0
+              fi
+              echo "Clone gagal (percobaan $attempt), mengulang..."
+              sleep 5
+            done
+            return 1
+          }
+
+          if [[ -z "$(find metroproto -type f -name '*.proto' -print -quit 2>/dev/null)" ]]; then
+            clone https://github.com/MetrolistGroup/metroproto.git metroproto
+          fi
+          LIBOPUS_DIR="opusDecoder/src/main/jni/libopus"
+          if [[ ! -f "$LIBOPUS_DIR/CMakeLists.txt" ]]; then
+            # Fetch the official v1.5.2 tag, then checkout its exact release commit.
+            # The tag is annotated; checking out its commit SHA avoids shallow-clone
+            # ambiguity around the annotated tag object.
+            clone https://github.com/xiph/opus.git "$LIBOPUS_DIR"
+            git -C "$LIBOPUS_DIR" fetch --depth 1 origin refs/tags/v1.5.2:refs/tags/v1.5.2
+            git -C "$LIBOPUS_DIR" checkout --detach ddbe48383984d56acd9e1ab6a090c54ca6b735a6
+            test "$(git -C "$LIBOPUS_DIR" rev-parse HEAD)" = \
+              "ddbe48383984d56acd9e1ab6a090c54ca6b735a6"
+          fi
+          # metroproto does not need Git history. Keep libopus/.git until its CMake
+          # configure step has read the v1.5.2 release tag for its native version.
+          rm -rf metroproto/.git
+
+          # Normalize only project-owned JNI sources. Do NOT touch files under
+          # $ANDROID_HOME: the hosted runner owns the SDK/CMake installation and
+          # changing those timestamps is forbidden (Operation not permitted).
+          # CMake creates a fresh build directory for each ABI, so SDK inputs
+          # already have timestamps older than the generated build.ninja file.
+          find opusDecoder/src/main/jni -type f \
+            -not -path '*/.git/*' -exec touch -m -- {} +
+
+          [[ -n "$(find metroproto -type f -name '*.proto' -print -quit)" ]] \
+            || { echo "::error::File .proto untuk metroproto tidak ditemukan"; exit 1; }
+          [[ -f opusDecoder/src/main/jni/libopus/CMakeLists.txt ]] \
+            || { echo "::error::libopus tidak lengkap"; exit 1; }
+          echo "metroproto: $(find metroproto -type f -name '*.proto' | wc -l) file .proto"
+          echo "libopus: OK"
+
+      # Model U²-NetP open-source dimasukkan ke assets sebelum APK dibangun.
+      # Jadi penghapus background dapat dipakai offline setelah APK terpasang.
+      - name: Download and verify U²-NetP model
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL_DIR="$PROJECT_DIR/androidApp/src/main/assets"
+          MODEL="$MODEL_DIR/u2netp.onnx"
+          TEMP="$RUNNER_TEMP/u2netp.onnx"
+          mkdir -p "$MODEL_DIR"
+          rm -f "$TEMP"
+          if ! curl --fail --location --retry 3 --retry-delay 2 \
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx" \
+            --output "$TEMP"; then
+            echo "Unduhan rilis GitHub gagal, mencoba mirror model terverifikasi."
+            curl --fail --location --retry 3 --retry-delay 2 \
+              "https://huggingface.co/edgetools/u2netp/resolve/25dee37ab19c5b6ad64ba6578eba63f1ae07720c/u2netp.onnx" \
+              --output "$TEMP"
+          fi
+          echo "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8  $TEMP" | sha256sum --check --status \
+            || { echo "::error title=Model tidak valid::SHA-256 model U²-NetP tidak cocok."; exit 1; }
+          test "$(stat -c %s "$TEMP")" = "4574861" \
+            || { echo "::error title=Ukuran model salah::Berkas model tidak lengkap."; exit 1; }
+          install -m 644 "$TEMP" "$MODEL"
+          echo "Model U²-NetP terverifikasi: $(du -h "$MODEL" | cut -f1)"
+
+      # Simpan unduhan Gradle supaya build ulang jauh lebih cepat.
+      - name: Restore Gradle cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.zip', '**/libs.versions.toml', '**/gradle-wrapper.properties') }}-${{ github.run_id }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ hashFiles('**/*.zip', '**/libs.versions.toml', '**/gradle-wrapper.properties') }}-
+            gradle-${{ runner.os }}-
+
+      # Diagnosa: cetak status HTTP tiap repositori plugin. Kalau build gagal lagi dengan
+      # "plugin was not found", baris di sini menunjukkan repositori mana yang bermasalah.
+      - name: Check plugin repositories
+        shell: bash
+        run: |
+          marker="org/gradle/toolchains/foojay-resolver-convention/org.gradle.toolchains.foojay-resolver-convention.gradle.plugin/1.0.0/org.gradle.toolchains.foojay-resolver-convention.gradle.plugin-1.0.0.pom"
+          for base in "https://plugins.gradle.org/m2" "https://repo.maven.apache.org/maven2" "https://maven.aliyun.com/repository/public"; do
+            code="$(curl -s -o /dev/null -m 30 -w '%{http_code}' "$base/$marker" || echo "gagal-koneksi")"
+            echo "$base -> HTTP $code"
+          done
+          echo "(200 = ada; 404 = tidak ada di repositori itu, wajar; 403/5xx/gagal-koneksi = repositori bermasalah)"
+
+      # Mesin Concat dari job "engine": library native + binding Kotlin + jembatan native masuk ke modul concatEditor.
+      - name: Download Concat engine
+        uses: actions/download-artifact@v8
+        with:
+          name: concat-engine
+          path: ${{ runner.temp }}/engine-in
+
+      - name: Install Concat engine into :concatEditor
+        shell: bash
+        run: |
+          set -euo pipefail
+          MOD="$PROJECT_DIR/concatEditor"
+          test -d "$MOD" || { echo "::error title=Modul hilang::Folder concatEditor tidak ada di proyek."; exit 1; }
+          mkdir -p "$MOD/src/main/jniLibs"
+          cp -r "$RUNNER_TEMP/engine-in/jniLibs/." "$MOD/src/main/jniLibs/"
+          cp -r "$RUNNER_TEMP/engine-in/java/uniffi" "$MOD/src/main/java/uniffi"
+          cp -r "$MOD/native-bridge/java/." "$MOD/src/main/java/"
+          test -f "$MOD/src/main/jniLibs/arm64-v8a/libconcat_mobile.so"
+          echo "Mesin Concat terpasang: $(du -sh "$MOD/src/main/jniLibs" | cut -f1)"
+
+      - name: Build Ymor APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          chmod +x ./gradlew
+          # Maven Central kadang membatasi unduhan (HTTP 429 "Too Many Requests") dari server GitHub.
+          # Hanya kegagalan jaringan seperti itu yang diulang. Error kode (compile) langsung berhenti agar tidak buang waktu.
+          LOG="$RUNNER_TEMP/gradle-attempt.log"
+          for attempt in 1 2 3 4; do
+            set +e
+            ./gradlew --no-daemon --stacktrace --console=plain :androidApp:assembleDebug 2>&1 | tee "$LOG"
+            code=${PIPESTATUS[0]}
+            set -e
+            if [ "$code" -eq 0 ]; then
+              exit 0
+            fi
+            if grep -qE "status code 429|Too Many Requests|Could not GET 'https://repo" "$LOG"; then
+              echo "::warning title=Unduhan dibatasi::Percobaan $attempt dari 4 gagal karena Maven membatasi unduhan (429). Menunggu lalu mengulang."
+              [ "$attempt" -lt 4 ] && sleep $((attempt * 90))
+            else
+              echo "::error title=Build gagal::Ini error kode (bukan jaringan). Lihat baris yang berawalan 'e:' di log."
+              exit 1
+            fi
+          done
+          echo "::error title=Build gagal::Gagal setelah 4 percobaan karena pembatasan unduhan."
+          exit 1
+
+      - name: Save Gradle cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.zip', '**/libs.versions.toml', '**/gradle-wrapper.properties') }}-${{ github.run_id }}
+
+      - name: Collect APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          APK="$(find androidApp/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          if [[ -z "$APK" ]]; then
+            echo "::error title=APK tidak ditemukan::Build selesai tetapi file .apk tidak ada."
+            exit 1
+          fi
+          if ! unzip -l "$APK" | grep -q 'assets/u2netp.onnx'; then
+            echo "::error title=Model tidak ikut APK::assets/u2netp.onnx tidak ditemukan di dalam APK."
+            exit 1
+          fi
+          if ! unzip -l "$APK" | grep -q 'lib/arm64-v8a/libconcat_mobile.so'; then
+            echo "::error title=Mesin Concat tidak ikut APK::lib/arm64-v8a/libconcat_mobile.so tidak ada di APK."
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/Ymor.apk"
+          (cd "$GITHUB_WORKSPACE/dist" && sha256sum Ymor.apk | tee SHA256SUMS.txt)
+          {
+            echo "### Ymor APK siap diunduh"
+            echo ""
+            echo "- Ukuran: $(du -h "$GITHUB_WORKSPACE/dist/Ymor.apk" | cut -f1)"
+            echo "- SHA-256: \`$(cut -d' ' -f1 "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt")\`"
+            echo "- Unduh artifact **Ymor-Android-APK** di bagian bawah halaman ini."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Ymor APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Ymor-Android-APK
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      # Kalau build gagal, laporan detailnya ikut diunggah supaya mudah dicek.
+      - name: Upload build reports (only on failure)
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: Ymor-build-reports
+          path: |
+            ${{ env.PROJECT_DIR }}/androidApp/build/reports
+            ${{ env.PROJECT_DIR }}/shared/build/reports
+            ${{ env.PROJECT_DIR }}/opusDecoder/build/opus-cmake/**/CMakeFiles/CMakeError.log
+          if-no-files-found: ignore
+          retention-days: 7
